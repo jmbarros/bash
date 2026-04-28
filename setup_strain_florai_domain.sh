@@ -3,87 +3,101 @@
 ####free to distributing, just give me some credits, okay ? :)         #####
 #### This script comes with ABSOLUTELY NO WARRANTY !!!                 #####
 ###########################################################################
-# Setup nginx virtual host + SSL (Let's Encrypt) for strain.florai.io
+# Cria Route no OKD para expor strain.florai.io com TLS edge
 ###########################################################################
 
 DOMAIN="strain.florai.io"
-EMAIL="admin@florai.io"
-WEBROOT="/var/www/$DOMAIN"
-NGINX_CONF="/etc/nginx/sites-available/$DOMAIN"
-NGINX_ENABLED="/etc/nginx/sites-enabled/$DOMAIN"
+NAMESPACE="${1:-strain}"
+SERVICE="${2:-strain}"
+SERVICE_PORT="${3:-8080}"
 
-check_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        echo "Este script precisa ser executado como root."
+check_oc() {
+    if ! command -v oc &>/dev/null; then
+        echo "Erro: 'oc' nao encontrado. Instale o cliente OpenShift/OKD."
         exit 1
     fi
 }
 
-install_dependencies() {
-    echo "[1/5] Instalando dependencias..."
-    apt-get update -q
-    apt-get install -y nginx certbot python3-certbot-nginx
+check_login() {
+    if ! oc whoami &>/dev/null; then
+        echo "Erro: nao autenticado no OKD. Execute: oc login <url>"
+        exit 1
+    fi
+    echo "Logado como: $(oc whoami)"
 }
 
-create_webroot() {
-    echo "[2/5] Criando diretorio web..."
-    mkdir -p "$WEBROOT"
-    cat > "$WEBROOT/index.html" <<EOF
-<!DOCTYPE html>
-<html lang="pt-BR">
-<head><meta charset="UTF-8"><title>$DOMAIN</title></head>
-<body><h1>$DOMAIN online!</h1></body>
-</html>
-EOF
-    chown -R www-data:www-data "$WEBROOT"
-}
-
-configure_nginx() {
-    echo "[3/5] Configurando nginx para $DOMAIN..."
-    cat > "$NGINX_CONF" <<EOF
-server {
-    listen 80;
-    server_name $DOMAIN;
-
-    root $WEBROOT;
-    index index.html index.htm;
-
-    access_log /var/log/nginx/${DOMAIN}_access.log;
-    error_log  /var/log/nginx/${DOMAIN}_error.log;
-
-    location / {
-        try_files \$uri \$uri/ =404;
-    }
-}
-EOF
-    ln -sf "$NGINX_CONF" "$NGINX_ENABLED"
-    nginx -t && systemctl reload nginx
-}
-
-issue_ssl() {
-    echo "[4/5] Emitindo certificado SSL para $DOMAIN..."
-    certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
-}
-
-verify() {
-    echo "[5/5] Verificando dominio..."
-    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "https://$DOMAIN" 2>/dev/null || echo "000")
-    if [ "$HTTP_CODE" == "200" ]; then
-        echo "Dominio $DOMAIN esta no ar! (HTTP $HTTP_CODE)"
+ensure_namespace() {
+    echo "[1/3] Verificando namespace '$NAMESPACE'..."
+    if ! oc get namespace "$NAMESPACE" &>/dev/null; then
+        echo "Criando namespace '$NAMESPACE'..."
+        oc new-project "$NAMESPACE"
     else
-        echo "Aviso: dominio retornou HTTP $HTTP_CODE. Verifique o DNS e o nginx."
+        oc project "$NAMESPACE"
     fi
 }
 
-main() {
-    check_root
-    install_dependencies
-    create_webroot
-    configure_nginx
-    issue_ssl
-    verify
-    echo ""
-    echo "Setup concluido: https://$DOMAIN"
+create_route() {
+    echo "[2/3] Criando Route para $DOMAIN..."
+
+    # Remove route anterior se existir
+    oc delete route "$SERVICE" -n "$NAMESPACE" --ignore-not-found=true
+
+    oc apply -n "$NAMESPACE" -f - <<EOF
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: $SERVICE
+  namespace: $NAMESPACE
+  labels:
+    app: $SERVICE
+spec:
+  host: $DOMAIN
+  to:
+    kind: Service
+    name: $SERVICE
+    weight: 100
+  port:
+    targetPort: $SERVICE_PORT
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+EOF
 }
 
-main
+verify() {
+    echo "[3/3] Verificando Route..."
+    oc get route "$SERVICE" -n "$NAMESPACE"
+    echo ""
+    HOST=$(oc get route "$SERVICE" -n "$NAMESPACE" -o jsonpath='{.spec.host}' 2>/dev/null)
+    echo "URL: https://$HOST"
+    HTTP_CODE=$(curl -sk -o /dev/null -w "%{http_code}" "https://$HOST" 2>/dev/null || echo "000")
+    echo "HTTP Status: $HTTP_CODE"
+    if [ "$HTTP_CODE" == "200" ] || [ "$HTTP_CODE" == "301" ] || [ "$HTTP_CODE" == "302" ]; then
+        echo "Dominio $DOMAIN esta no ar!"
+    else
+        echo "Aviso: HTTP $HTTP_CODE. Verifique se o DNS aponta para o router do OKD e se o Service '$SERVICE' existe."
+    fi
+}
+
+usage() {
+    echo "Uso: $0 [namespace] [service] [port]"
+    echo "  namespace: projeto OKD (default: strain)"
+    echo "  service:   nome do Service (default: strain)"
+    echo "  port:      porta do Service (default: 8080)"
+    echo ""
+    echo "Exemplo: $0 strain strain-app 8080"
+}
+
+main() {
+    if [ "${1}" == "-h" ] || [ "${1}" == "--help" ]; then
+        usage; exit 0
+    fi
+    check_oc
+    check_login
+    ensure_namespace
+    create_route
+    verify
+}
+
+main "$@"
