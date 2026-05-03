@@ -242,5 +242,59 @@ def move_on_nfs(source_nfs_path: str, dest_nfs_path: str, overwrite: bool = Fals
         return f"Move failed: {e}"
 
 
+@mcp.tool()
+def create_nfs_dir(path: str, exist_ok: bool = True) -> str:
+    """
+    Create a directory on the NFS share.
+
+    Args:
+        path: Path relative to the NFS mount to create (parents created automatically).
+        exist_ok: Don't error if the directory already exists.
+    """
+    try:
+        target = _resolve_nfs_path(path)
+    except ValueError as e:
+        return f"Error: {e}"
+    try:
+        target.mkdir(parents=True, exist_ok=exist_ok)
+        return f"Directory created: {target}"
+    except FileExistsError:
+        return f"Already exists: {target}"
+    except PermissionError as e:
+        return f"Permission denied: {e}"
+    except OSError as e:
+        return f"Failed: {e}"
+
+
+@mcp.tool()
+def write_nfs_file(path: str, content: str, overwrite: bool = False, encoding: str = "utf-8") -> str:
+    """
+    Create or overwrite a text file on the NFS share.
+
+    Args:
+        path: Destination path relative to the NFS mount.
+        content: Text content to write to the file.
+        overwrite: Overwrite if the file already exists.
+        encoding: Text encoding (default utf-8).
+    """
+    try:
+        target = _resolve_nfs_path(path)
+    except ValueError as e:
+        return f"Error: {e}"
+    if target.exists() and not overwrite:
+        return (
+            f"File already exists: {target}. "
+            "Set overwrite=true to replace it."
+        )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding=encoding)
+        return f"File written: {target} ({target.stat().st_size} bytes)"
+    except PermissionError as e:
+        return f"Permission denied: {e}"
+    except OSError as e:
+        return f"Write failed: {e}"
+
+
 if __name__ == "__main__":
     mcp.run()
